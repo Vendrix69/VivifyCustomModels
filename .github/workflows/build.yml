@@ -1,0 +1,73 @@
+name: Build VivifyCustomModels
+
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - 'VivifyCustomModels.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Extract source and build references
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'VivifyCustomModels.zip'
+          $project = Join-Path $env:RUNNER_TEMP 'VivifyCustomModels-source'
+          if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
+            throw 'VivifyCustomModels.zip must be in the repository root.'
+          }
+          if (Test-Path -LiteralPath $project) { Remove-Item -LiteralPath $project -Recurse -Force }
+          Expand-Archive -LiteralPath $archive -DestinationPath $project -Force
+          foreach ($item in @('build.ps1', 'manifest.json', 'src', 'references/Beat Saber_Data/Managed', 'references/Plugins', 'references/Libs')) {
+            if (!(Test-Path -LiteralPath (Join-Path $project $item))) { throw "Archive is missing: $item" }
+          }
+          "VIVIFY_PROJECT=$project" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Compile VivifyCustomModels.dll
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:VIVIFY_PROJECT 'build.ps1'
+          $refs = Join-Path $env:VIVIFY_PROJECT 'references'
+          & $script -GamePath $refs -SdkMajor 8
+          $dll = Join-Path $env:VIVIFY_PROJECT 'bin/VivifyCustomModels.dll'
+          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Build did not produce VivifyCustomModels.dll.' }
+
+      - name: Stage installable plugin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'VivifyCustomModels-artifact'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          $plugins = Join-Path $stage 'Plugins'
+          New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:VIVIFY_PROJECT 'bin/VivifyCustomModels.dll') -Destination $plugins
+          $pdb = Join-Path $env:VIVIFY_PROJECT 'bin/VivifyCustomModels.pdb'
+          if (Test-Path -LiteralPath $pdb -PathType Leaf) { Copy-Item -LiteralPath $pdb -Destination $plugins }
+          Get-ChildItem -LiteralPath $plugins
+
+      - name: Upload VivifyCustomModels
+        uses: actions/upload-artifact@v4
+        with:
+          name: VivifyCustomModels
+          path: ${{ runner.temp }}/VivifyCustomModels-artifact/
+          if-no-files-found: error
