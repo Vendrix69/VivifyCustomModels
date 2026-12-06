@@ -1,34 +1,192 @@
-name: Build VivifyCustomModels
-
+name: Build VivifyCustomModels (GPU compositor)
 'on':
   workflow_dispatch:
   push:
     paths:
       - 'VivifyCustomModels.zip'
       - '.github/workflows/build.yml'
-
 permissions:
   contents: read
 
 jobs:
+  shader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract independent shader project
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, zipfile
+          with zipfile.ZipFile('VivifyCustomModels.zip') as z:
+              members=[n for n in z.namelist() if n.startswith('CompositorUnity/')]
+              if not members:
+                  raise SystemExit('Missing CompositorUnity in build ZIP')
+              for n in members:
+                  z.extract(n,'.')
+          p=pathlib.Path('CompositorUnity/Packages/manifest.json')
+          m=json.loads(p.read_text(encoding='utf-8-sig'))
+          m.setdefault('dependencies',{})['com.unity.modules.assetbundle']='1.0.0'
+          p.write_text(json.dumps(m,indent=2)+'\n',encoding='utf-8')
+          print('Enabled Unity built-in AssetBundle module:',p.read_text())
+          PY
+      - name: Check Unity licensing configuration
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          if [ -z "$UNITY_LICENSE" ] && [ -z "$UNITY_SERIAL" ] && { [ -z "$UNITY_EMAIL" ] || [ -z "$UNITY_PASSWORD" ]; }; then
+            echo "::error::Shader compilation requires a licensed Unity editor. Configure GameCI license secrets."
+            exit 1
+          fi
+      - name: Compile independent D3D11 compositor shader
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          projectPath: CompositorUnity
+          unityVersion: 2022.3.33f1
+          targetPlatform: StandaloneWindows64
+          buildMethod: VcmCompositorBuild.Build
+          allowDirtyBuild: true
+          versioning: Custom
+          version: "1.0.0"
+      - name: Verify shader bundle contains loadable object metadata
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+
+          def decode(data, expected, flags):
+              kind=flags&63
+              if kind==0:
+                  assert len(data)==expected
+                  return data
+              assert kind in (2,3), f'Unexpected compression {kind}'
+              out=bytearray()
+              p=0
+              def length(n):
+                  nonlocal p
+                  if n==15:
+                      while True:
+                          v=data[p];p+=1;n+=v
+                          if v!=255:break
+                  return n
+              while p<len(data):
+                  token=data[p];p+=1
+                  n=length(token>>4)
+                  assert p+n<=len(data) and len(out)+n<=expected
+                  out.extend(data[p:p+n]);p+=n
+                  if p==len(data):break
+                  offset=int.from_bytes(data[p:p+2],'little');p+=2
+                  n=length(token&15)+4
+                  assert 0<offset<=len(out) and len(out)+n<=expected
+                  for _ in range(n):out.append(out[-offset])
+              assert len(out)==expected
+              return bytes(out)
+
+          def objects(blob):
+              assert struct.unpack_from('>I',blob,8)[0]==22
+              endian='<' if blob[16]==0 else '>'
+              p=blob.index(b'\0',48)+1
+              platform=struct.unpack_from(endian+'i',blob,p)[0];p+=4
+              assert platform==19, f'Wrong platform: {platform}'
+              tree=blob[p];p+=1
+              def i32():
+                  nonlocal p
+                  v=struct.unpack_from(endian+'i',blob,p)[0];p+=4
+                  return v
+              types=[]
+              count=i32();assert 0<count<1000
+              for _ in range(count):
+                  cls=i32();p+=3
+                  if cls==114:p+=16
+                  p+=16
+                  if tree:
+                      nn=i32();ss=i32()
+                      assert 0<=nn<100000 and 0<=ss<10000000
+                      p+=nn*32+ss
+                      dep=i32();assert 0<=dep<100000
+                      p+=dep*4
+                  types.append(cls)
+              count=i32();assert 0<count<10000
+              ids=[]
+              for _ in range(count):
+                  p=(p+3)&~3
+                  path,off,size,typ=struct.unpack_from(endian+'qQIi',blob,p);p+=24
+                  assert 0<=typ<len(types)
+                  ids.append(types[typ])
+              return ids
+
+          def inspect(b):
+              assert b.startswith(b'UnityFS\0')
+              v=struct.unpack_from('>I',b,8)[0]
+              assert v in (6,7,8)
+              p=12
+              for _ in range(2):p=b.index(b'\0',p)+1
+              total,cs,us,fl=struct.unpack_from('>QIII',b,p);p+=20
+              assert total==len(b) and 0<us<=32*1024*1024
+              if v>=7:p=(p+15)&~15
+              table=decode(b[-cs:] if fl&128 else b[p:p+cs],us,fl)
+              start=p+(0 if fl&128 else cs)
+              if fl&512:start=(start+15)&~15
+              q=16
+              count=struct.unpack_from('>I',table,q)[0];q+=4
+              parts=[];unpacked=0
+              for _ in range(count):
+                  u,c,f=struct.unpack_from('>IIH',table,q);q+=10
+                  unpacked+=u
+                  assert unpacked<=64*1024*1024
+                  parts.append(decode(b[start:start+c],u,f));start+=c
+              raw=b''.join(parts)
+              count=struct.unpack_from('>I',table,q)[0];q+=4
+              ids=[]
+              for _ in range(count):
+                  off,size,flags=struct.unpack_from('>QQI',table,q);q+=20
+                  end=table.index(b'\0',q);name=table[q:end];q=end+1
+                  assert off+size<=len(raw)
+                  if flags&4:ids.extend(objects(raw[off:off+size]))
+              return ids
+
+          p=Path('build/StandaloneWindows64/vcm-compositor.bundle')
+          assert p.is_file(), 'Unity did not produce the compositor bundle'
+          assert 16<p.stat().st_size<=32*1024*1024
+          ids=inspect(p.read_bytes())
+          print('Serialized object classes:', ids)
+          assert 48 in ids, 'Missing Shader object'
+          assert 142 in ids, 'Missing AssetBundle object: check com.unity.modules.assetbundle'
+          print('Verified Shader and AssetBundle objects;',p.stat().st_size,'bytes')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vcm-compositor-bundle
+          path: build/StandaloneWindows64/vcm-compositor.bundle
+          if-no-files-found: error
+          retention-days: 7
+
   build:
+    needs: shader
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - name: Set up .NET 8 SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-
       - name: Extract source and build references
         run: |
           $ErrorActionPreference = 'Stop'
@@ -43,7 +201,11 @@ jobs:
             if (!(Test-Path -LiteralPath (Join-Path $project $item))) { throw "Archive is missing: $item" }
           }
           "VIVIFY_PROJECT=$project" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
+      - name: Download compiled compositor resource
+        uses: actions/download-artifact@v4
+        with:
+          name: vcm-compositor-bundle
+          path: ${{ runner.temp }}/VivifyCustomModels-source/assets
       - name: Compile VivifyCustomModels.dll
         run: |
           $ErrorActionPreference = 'Stop'
@@ -52,7 +214,6 @@ jobs:
           & $script -GamePath $refs -SdkMajor 8
           $dll = Join-Path $env:VIVIFY_PROJECT 'bin/VivifyCustomModels.dll'
           if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Build did not produce VivifyCustomModels.dll.' }
-
       - name: Stage installable plugin
         run: |
           $ErrorActionPreference = 'Stop'
@@ -64,7 +225,6 @@ jobs:
           $pdb = Join-Path $env:VIVIFY_PROJECT 'bin/VivifyCustomModels.pdb'
           if (Test-Path -LiteralPath $pdb -PathType Leaf) { Copy-Item -LiteralPath $pdb -Destination $plugins }
           Get-ChildItem -LiteralPath $plugins
-
       - name: Upload VivifyCustomModels
         uses: actions/upload-artifact@v4
         with:
